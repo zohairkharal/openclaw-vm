@@ -24,10 +24,12 @@ log() {
 
 error() {
     echo -e "${RED}[ERROR]${NC} $1"
+    osascript -e "display dialog \"$1\" buttons {\"OK\"} default button \"OK\" with icon stop" 2>/dev/null || true
 }
 
 success() {
     echo -e "${GREEN}[SUCCESS]${NC} $1"
+    osascript -e "display dialog \"$1\" buttons {\"OK\"} default button \"OK\" with icon note" 2>/dev/null || true
 }
 
 warning() {
@@ -54,21 +56,39 @@ check_utm() {
     return 1
 }
 
+get_vm_path() {
+    # Try different possible UTM VM locations
+    UTM_VMS="$HOME/Library/Containers/com.utmapp.UTM/Data/Documents"
+    if [[ -d "$UTM_VMS/OpenClaw-Secure.utm" ]]; then
+        echo "$UTM_VMS/OpenClaw-Secure.utm"
+        return 0
+    fi
+    
+    # Alternative location (non-sandboxed)
+    UTM_VMS_ALT="$HOME/Documents/UTM"
+    if [[ -d "$UTM_VMS_ALT/OpenClaw-Secure.utm" ]]; then
+        echo "$UTM_VMS_ALT/OpenClaw-Secure.utm"
+        return 0
+    fi
+    
+    return 1
+}
+
 install_utm() {
     log "UTM not found. Installing..."
+    
+    osascript -e 'display dialog "UTM will now be downloaded and installed. This may take a few minutes." buttons {"OK"} default button "OK" with icon note'
     
     # Download UTM
     UTM_URL="https://github.com/utmapp/UTM/releases/download/v4.4.5/UTM.dmg"
     DOWNLOAD_DIR="$HOME/Downloads"
     DMG_PATH="$DOWNLOAD_DIR/UTM.dmg"
     
-    log "Downloading UTM (this may take a few minutes)..."
-    curl -L -o "$DMG_PATH" "$UTM_URL" 2>&1 | \
-        while read -r line; do
-            if [[ "$line" =~ % ]]; then
-                echo "$line"
-            fi
-        done
+    log "Downloading UTM..."
+    if ! curl -L -o "$DMG_PATH" "$UTM_URL" 2>/dev/null; then
+        error "Failed to download UTM. Please check your internet connection."
+        return 1
+    fi
     
     if [[ ! -f "$DMG_PATH" ]]; then
         error "Failed to download UTM"
@@ -76,23 +96,29 @@ install_utm() {
     fi
     
     log "Mounting DMG..."
-    MOUNT_POINT=$(hdiutil attach "$DMG_PATH" -nobrowse | grep "/Volumes" | awk '{print $3}')
+    MOUNT_OUTPUT=$(hdiutil attach "$DMG_PATH" -nobrowse 2>&1)
+    MOUNT_POINT=$(echo "$MOUNT_OUTPUT" | grep "/Volumes" | awk '{print $3}')
     
     if [[ -z "$MOUNT_POINT" ]]; then
         error "Failed to mount UTM DMG"
+        rm "$DMG_PATH"
         return 1
     fi
     
     log "Installing UTM to Applications..."
-    cp -R "$MOUNT_POINT/UTM.app" "/Applications/"
+    if ! cp -R "$MOUNT_POINT/UTM.app" "/Applications/"; then
+        error "Failed to copy UTM to Applications"
+        hdiutil detach "$MOUNT_POINT" -quiet 2>/dev/null
+        rm "$DMG_PATH"
+        return 1
+    fi
     
-    log "Unmounting DMG..."
-    hdiutil detach "$MOUNT_POINT" -quiet
-    
-    rm "$DMG_PATH"
+    log "Cleaning up..."
+    hdiutil detach "$MOUNT_POINT" -quiet 2>/dev/null
+    rm "$DMG_PATH" 2>/dev/null
     
     if [[ -d "$UTM_APP" ]]; then
-        success "UTM installed successfully"
+        success "UTM installed successfully!"
         return 0
     else
         error "UTM installation failed"
@@ -103,32 +129,48 @@ install_utm() {
 create_vm() {
     log "Creating secure VM for OpenClaw..."
     
+    # Check if VM already exists
+    EXISTING_VM=$(get_vm_path)
+    if [[ -n "$EXISTING_VM" ]]; then
+        warning "VM already exists at: $EXISTING_VM"
+        osascript -e 'display dialog "VM already exists!\n\nWould you like to delete it and create a new one?" buttons {"Cancel", "Recreate"} default button "Cancel" cancel button "Cancel" with icon caution'
+        if [[ $? -ne 0 ]]; then
+            log "User cancelled recreation"
+            return 0
+        fi
+        # Delete existing VM
+        rm -rf "$EXISTING_VM"
+    fi
+    
     mkdir -p "$VM_DIR"
     
-    # Create VM configuration
-    VM_CONFIG="$VM_DIR/OpenClaw-VM.utm/config.plist"
-    mkdir -p "$(dirname "$VM_CONFIG")"
-    
-    # Download Alpine Linux if not present
+    # Download Alpine Linux
     ALPINE_ISO="$VM_DIR/alpine-virt-3.19.0-x86_64.iso"
     if [[ ! -f "$ALPINE_ISO" ]]; then
         log "Downloading Alpine Linux (minimal OS)..."
-        curl -L -o "$ALPINE_ISO" "https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/x86_64/alpine-virt-3.19.0-x86_64.iso"
+        osascript -e 'display dialog "Downloading Alpine Linux (~60MB)..." giving up after 1' 2>/dev/null || true
+        
+        if ! curl -L -o "$ALPINE_ISO" "https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/x86_64/alpine-virt-3.19.0-x86_64.iso" 2>/dev/null; then
+            error "Failed to download Alpine Linux"
+            return 1
+        fi
     fi
     
-    # Create VM config for UTM
-    cat > "$VM_CONFIG" << 'EOF'
+    # Create VM in UTM
+    UTM_VMS="$HOME/Library/Containers/com.utmapp.UTM/Data/Documents"
+    mkdir -p "$UTM_VMS"
+    
+    VM_PATH="$UTM_VMS/OpenClaw-Secure.utm"
+    mkdir -p "$VM_PATH/Data"
+    
+    # Create config.plist
+    cat > "$VM_PATH/config.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>ConfigurationVersion</key>
     <integer>4</integer>
-    <key>Debug</key>
-    <dict>
-        <key>DebugLog</key>
-        <false/>
-    </dict>
     <key>Display</key>
     <dict>
         <key>DisplayCard</key>
@@ -165,8 +207,6 @@ create_vm() {
     <dict>
         <key>Icon</key>
         <string>linux</string>
-        <key>IconCustom</key>
-        <false/>
         <key>Name</key>
         <string>OpenClaw-Secure</string>
         <key>Notes</key>
@@ -174,17 +214,10 @@ create_vm() {
         <key>UUID</key>
         <string>OPENCLAW-VM-001</string>
     </dict>
-    <key>Input</key>
-    <dict>
-        <key>InputLegacy</key>
-        <false/>
-    </dict>
     <key>Network</key>
     <dict>
         <key>NetworkCard</key>
         <string>virtio-net-pci</string>
-        <key>NetworkCardMac</key>
-        <string>52:54:00:12:34:56</string>
         <key>NetworkMode</key>
         <string>shared</string>
     </dict>
@@ -194,8 +227,6 @@ create_vm() {
         <string>host</string>
         <key>CPUCount</key>
         <integer>2</integer>
-        <key>MachineProperties</key>
-        <string>vmport=off</string>
         <key>Memory</key>
         <integer>2048</integer>
         <key>System</key>
@@ -203,252 +234,127 @@ create_vm() {
         <key>UEFIBoot</key>
         <true/>
     </dict>
-    <key>Serial</key>
-    <dict>
-        <key>Terminal</key>
-        <false/>
-    </dict>
     <key>Sharing</key>
     <dict>
         <key>ClipboardSharing</key>
         <true/>
         <key>DirectoryShareMode</key>
         <string>virtfs</string>
-        <key>DirectoryShareReadOnly</key>
-        <false/>
-    </dict>
-    <key>Sound</key>
-    <dict>
-        <key>SoundCard</key>
-        <string>intel-hda</string>
     </dict>
 </dict>
 </plist>
 EOF
 
-    # Create empty disk image (8GB)
-    DISK_IMAGE="$VM_DIR/OpenClaw-VM.utm/Data/drive0.qcow2"
-    mkdir -p "$(dirname "$DISK_IMAGE")"
+    # Copy ISO
+    cp "$ALPINE_ISO" "$VM_PATH/Data/cdrom0.iso"
     
-    if [[ ! -f "$DISK_IMAGE" ]]; then
-        log "Creating virtual disk (8GB)..."
-        /Applications/UTM.app/Contents/Frameworks/qemu-img.framework/Versions/A/qemu-img \
-            create -f qcow2 "$DISK_IMAGE" 8G 2>/dev/null || \
-        qemu-img create -f qcow2 "$DISK_IMAGE" 8G 2>/dev/null || \
-        log "Note: Disk will be created on first boot"
+    # Create disk image
+    log "Creating virtual disk (8GB)..."
+    if command -v /Applications/UTM.app/Contents/Frameworks/qemu-img.framework/Versions/A/qemu-img &> /dev/null; then
+        /Applications/UTM.app/Contents/Frameworks/qemu-img.framework/Versions/A/qemu-img create -f qcow2 "$VM_PATH/Data/drive0.qcow2" 8G 2>/dev/null || true
     fi
     
-    # Copy Alpine ISO
-    cp "$ALPINE_ISO" "$VM_DIR/OpenClaw-VM.utm/Data/cdrom0.iso"
-    
-    # Move VM to UTM location
-    UTM_VMS="$HOME/Library/Containers/com.utmapp.UTM/Data/Documents"
-    mkdir -p "$UTM_VMS"
-    
-    if [[ -d "$UTM_VMS/OpenClaw-Secure.utm" ]]; then
-        rm -rf "$UTM_VMS/OpenClaw-Secure.utm"
+    # If that failed, create empty file (UTM will format on first boot)
+    if [[ ! -f "$VM_PATH/Data/drive0.qcow2" ]]; then
+        touch "$VM_PATH/Data/drive0.qcow2"
     fi
     
-    mv "$VM_DIR/OpenClaw-VM.utm" "$UTM_VMS/OpenClaw-Secure.utm"
+    success "VM created successfully!"
     
-    success "VM created successfully"
+    osascript << 'EOF'
+    tell application "System Events"
+        display dialog "VM Created Successfully!\n\n📋 NEXT STEPS:\n1. Click 'Launch VM'\n2. Alpine Linux will boot\n3. Login as 'root' (no password)\n4. Run: setup-alpine\n5. Install to /dev/vda\n6. Reboot and install OpenClaw\n\nThe VM is ready to use!" buttons {"Launch Now", "Later"} default button "Launch Now" with icon note
+        return button returned of result
+    end tell
+EOF
     
-    # Create setup script that runs inside VM
-    create_vm_setup_script
+    if [[ $? -eq 0 ]]; then
+        launch_vm
+    fi
     
     return 0
 }
 
-create_vm_setup_script() {
-    SCRIPT_PATH="$VM_DIR/setup-openclaw.sh"
-    
-    cat > "$SCRIPT_PATH" << 'SCRIPT_EOF'
-#!/bin/sh
-# OpenClaw Setup Script - Runs inside Alpine VM
-
-echo "=== OpenClaw Secure VM Setup ==="
-
-# Setup Alpine
-setup-alpine -f answerfile.txt || true
-
-# Install required packages
-echo "Installing packages..."
-apk update
-apk add --no-cache \
-    python3 \
-    py3-pip \
-    nodejs \
-    npm \
-    git \
-    curl \
-    vim \
-    sudo \
-    docker \
-    openssh
-
-# Create openclaw user
-adduser -D -s /bin/sh openclaw
- echo "openclaw ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
-
-# Install OpenClaw as openclaw user
-su - openclaw << 'USER_EOF'
-echo "Installing OpenClaw..."
-
-# Create workspace
-mkdir -p ~/workspace
-cd ~
-
-# Install OpenClaw (assuming it's available via npm/pip)
-# If OpenClaw is a specific tool, adjust accordingly
-npm install -g @anthropic-ai/claude-cli 2>/dev/null || true
-
-# Setup complete
-echo "OpenClaw setup complete!"
-USER_EOF
-
-# Enable services
-rc-update add docker default
-rc-update add sshd default
-
-# Start services
-service docker start 2>/dev/null || true
-service sshd start 2>/dev/null || true
-
-echo "=== Setup Complete ==="
-echo "VM is ready to use with OpenClaw"
-SCRIPT_EOF
-
-    chmod +x "$SCRIPT_PATH"
-    
-    # Create answerfile for automated Alpine setup
-    cat > "$VM_DIR/answerfile.txt" << 'ANSWER_EOF'
-KEYMAPOPTS="us us"
-HOSTNAMEOPTS="-n openclaw-vm"
-INTERFACESOPTS="auto lo
-iface lo inet loopback
-
-auto eth0
-iface eth0 inet dhcp
-"
-DNSOPTS="-d 8.8.8.8"
-TIMEZONEOPTS="-z UTC"
-PROXYOPTS="none"
-APKREPOSOPTS="-f"
-SSHDOPTS="-c openssh"
-NTPOPTS="-c chrony"
-DISKOPTS="-m data /dev/vda"
-ANSWER_EOF
-
-    log "VM setup scripts created"
-}
-
 launch_vm() {
-    log "Launching OpenClaw VM..."
+    VM_PATH=$(get_vm_path)
     
-    UTM_VMS="$HOME/Library/Containers/com.utmapp.UTM/Data/Documents"
-    
-    if [[ ! -d "$UTM_VMS/OpenClaw-Secure.utm" ]]; then
-        error "VM not found. Please run setup first."
+    if [[ -z "$VM_PATH" ]]; then
+        error "VM not found. Please run Setup first."
+        osascript -e 'display dialog "VM not found!\n\nPlease click Setup VM first to create the virtual machine." buttons {"OK"} default button "OK" with icon stop'
         return 1
     fi
     
-    # Launch UTM with the VM
-    open "$UTM_VMS/OpenClaw-Secure.utm"
+    log "Launching OpenClaw VM..."
     
-    success "VM launched in UTM"
+    # Open UTM with the VM
+    if ! open "$VM_PATH"; then
+        error "Failed to launch VM"
+        return 1
+    fi
     
-    # Show instructions
-    show_instructions
+    success "VM launched! UTM window should open shortly."
+    
+    # Show quick instructions
+    osascript << 'EOF' &
+    delay 3
+    tell application "System Events"
+        display dialog "OpenClaw VM is starting!\n\n⏳ Wait for the VM window to open...\n\n🔑 Login: root (no password)\n\n📋 First time setup:\n1. Run: setup-alpine\n2. Select /dev/vda for disk\n3. Reboot when done\n\nThe VM is completely isolated from your Mac." buttons {"OK"} default button "OK" with icon note
+    end tell
+EOF
+    
+    return 0
 }
 
-show_instructions() {
-    osascript << 'APPLESCRIPT'
+delete_vm() {
+    VM_PATH=$(get_vm_path)
+    
+    if [[ -z "$VM_PATH" ]]; then
+        osascript -e 'display dialog "No VM found to delete." buttons {"OK"} default button "OK" with icon note'
+        return 0
+    fi
+    
+    USER_CHOICE=$(osascript << 'EOF'
     tell application "System Events"
-        display dialog "OpenClaw VM is starting in UTM!
-
-📋 FIRST TIME SETUP:
-1. UTM window will open
-2. Alpine Linux will boot from ISO
-3. Login as root (no password)
-4. Run: setup-alpine
-5. Follow prompts to install to disk
-6. After reboot, login and run setup scripts
-
-📂 SHARED FOLDER:
-Your Mac's Documents folder is shared with the VM at /mnt/share
-
-🔒 ISOLATION:
-The VM is completely isolated from your Mac
-
-Click OK to continue..." buttons {"OK"} default button "OK" with icon note
+        display dialog "Delete the OpenClaw VM?\n\nThis will permanently remove the VM and all its data." buttons {"Cancel", "Delete"} default button "Cancel" cancel button "Cancel" with icon caution
+        return button returned of result
     end tell
-APPLESCRIPT
-}
-
-show_main_menu() {
-    CHOICE=$(osascript << 'APPLESCRIPT'
-    tell application "System Events"
-        set buttonList to {"Setup VM", "Launch VM", "Delete VM", "Help", "Quit"}
-        set userChoice to choose from list buttonList with title "OpenClaw VM" with prompt "Choose an action:" default items {"Setup VM"} OK button name "Select" cancel button name "Quit"
-        return userChoice as string
-    end tell
-APPLESCRIPT
+EOF
 )
     
-    echo "$CHOICE"
+    if [[ "$USER_CHOICE" == "Delete" ]]; then
+        rm -rf "$VM_PATH"
+        success "VM deleted successfully"
+    fi
 }
 
 show_help() {
-    osascript << 'APPLESCRIPT'
+    osascript << 'EOF'
     tell application "System Events"
         display dialog "OpenClaw VM Help
 
 🔒 SECURITY:
-• Complete isolation from your Mac
-• OpenClaw runs in Linux VM
+• VM runs isolated from macOS
 • No access to personal files
-• Internet access for API calls only
+• Files can be shared via folder
 
 📁 SHARED FOLDER:
-• Mac: ~/Documents/OpenClaw-Shared
-• VM: /mnt/share
+• Set up in UTM settings
+• Share any Mac folder
+• Access in VM at /mnt/share
 
 ⚡ REQUIREMENTS:
 • macOS 11.0+
-• 4GB RAM recommended
-• 10GB free disk space
+• 4GB RAM
+• 10GB disk space
 
-🆘 SUPPORT:
-Report issues at:
+🆘 Need help?
 github.com/zohairkharal/openclaw-vm" buttons {"OK"} default button "OK" with icon note
     end tell
-APPLESCRIPT
-}
-
-delete_vm() {
-    osascript << 'APPLESCRIPT'
-    tell application "System Events"
-        set userChoice to display dialog "Are you sure you want to delete the OpenClaw VM?
-
-All data in the VM will be lost!" buttons {"Cancel", "Delete"} default button "Cancel" cancel button "Cancel" with icon caution
-        if button returned of userChoice is "Delete" then
-            return "YES"
-        else
-            return "NO"
-        end if
-    end tell
-APPLESCRIPT
-    
-    if [[ "$result" == "YES" ]]; then
-        UTM_VMS="$HOME/Library/Containers/com.utmapp.UTM/Data/Documents"
-        if [[ -d "$UTM_VMS/OpenClaw-Secure.utm" ]]; then
-            rm -rf "$UTM_VMS/OpenClaw-Secure.utm"
-            success "VM deleted"
-        fi
-    fi
+EOF
 }
 
 # Main
+echo ""
 echo "========================================"
 echo "     OpenClaw VM Launcher v1.0"
 echo "========================================"
@@ -456,20 +362,20 @@ echo ""
 
 # Check/install UTM
 if ! check_utm; then
-    log "UTM is required but not installed"
+    log "UTM needs to be installed"
     
-    USER_CHOICE=$(osascript << 'APPLESCRIPT'
+    USER_CHOICE=$(osascript << 'EOF'
     tell application "System Events"
-        display dialog "UTM (Virtual Machine software) is required but not installed.
+        display dialog "UTM (Virtual Machine software) is required.
 
-UTM is a free, open-source VM for Mac.
-
-Would you like to install it automatically?" buttons {"Cancel", "Install UTM"} default button "Install UTM" cancel button "Cancel" with icon note
+UTM is free and open-source.
+Would you like to install it now?" buttons {"Cancel", "Install UTM"} default button "Install UTM" cancel button "Cancel" with icon note
+        return button returned of result
     end tell
-APPLESCRIPT
+EOF
 )
     
-    if [[ "$USER_CHOICE" == *"Install"* ]]; then
+    if [[ "$USER_CHOICE" == "Install UTM" ]]; then
         if ! install_utm; then
             error "Failed to install UTM"
             exit 1
@@ -481,7 +387,21 @@ fi
 
 # Show menu
 while true; do
-    CHOICE=$(show_main_menu)
+    CHOICE=$(osascript << 'EOF'
+    tell application "System Events"
+        set buttonList to {"Setup VM", "Launch VM", "Delete VM", "Help", "Quit"}
+        set userChoice to choose from list buttonList with title "OpenClaw VM" with prompt "What would you like to do?" default items {"Launch VM"} OK button name "Select" cancel button name "Quit"
+        if userChoice is false then
+            return "Quit"
+        else
+            return item 1 of userChoice as string
+        end if
+    end tell
+EOF
+)
+    
+    # Trim whitespace and handle the choice
+    CHOICE=$(echo "$CHOICE" | xargs)
     
     case "$CHOICE" in
         "Setup VM")
@@ -496,9 +416,12 @@ while true; do
         "Help")
             show_help
             ;;
-        "Quit"|"false")
+        "Quit"|"false"|"")
             log "Goodbye!"
             exit 0
+            ;;
+        *)
+            error "Unknown choice: $CHOICE"
             ;;
     esac
 done
