@@ -44,17 +44,19 @@ check_utm() {
 }
 
 get_vm_path() {
-    UTM_VMS="$HOME/Library/Containers/com.utmapp.UTM/Data/Documents"
-    if [[ -d "$UTM_VMS/OpenClaw-Secure.utm" ]]; then
-        echo "$UTM_VMS/OpenClaw-Secure.utm"
-        return 0
-    fi
+    # Check multiple possible locations
+    local paths=(
+        "$HOME/Library/Containers/com.utmapp.UTM/Data/Documents/OpenClaw-Secure.utm"
+        "$HOME/Documents/UTM/OpenClaw-Secure.utm"
+        "$HOME/Library/Application Support/com.utmapp.UTM/VirtualMachines/OpenClaw-Secure.utm"
+    )
     
-    UTM_VMS_ALT="$HOME/Documents/UTM"
-    if [[ -d "$UTM_VMS_ALT/OpenClaw-Secure.utm" ]]; then
-        echo "$UTM_VMS_ALT/OpenClaw-Secure.utm"
-        return 0
-    fi
+    for path in "${paths[@]}"; do
+        if [[ -d "$path" ]]; then
+            echo "$path"
+            return 0
+        fi
+    done
     
     return 1
 }
@@ -232,20 +234,48 @@ launch_vm() {
     VM_PATH=$(get_vm_path)
     
     if [[ -z "$VM_PATH" ]]; then
-        osascript << 'APPLESCRIPT' 2>/dev/null
-            display alert "VM Not Found" message "Please run Setup VM first to create the virtual machine." as critical
-APPLESCRIPT
+        echo ""
+        echo "❌ VM NOT FOUND"
+        echo ""
+        echo "Please run option 1 (Setup VM) first to create the virtual machine."
+        echo ""
         return 1
     fi
     
-    log "Launching VM..."
-    open "$VM_PATH"
+    log "Launching VM from: $VM_PATH"
     
-    (sleep 2 && osascript << 'APPLESCRIPT' 2>/dev/null
-        display notification "VM is starting in UTM" with title "OpenClawVM"
-        display dialog "OpenClaw VM is starting!\n\n⏳ Wait for the VM window...\n\n🔑 Login: root (no password)\n\n📋 First time:\n1. Run: setup-alpine\n2. Select /dev/vda\n3. Reboot when done" buttons {"OK"} default button "OK" with icon note
-APPLESCRIPT
-) &
+    # Check if UTM is running, if not launch it
+    if ! pgrep -x "UTM" > /dev/null; then
+        log "Starting UTM..."
+        open "/Applications/UTM.app"
+        sleep 2
+    fi
+    
+    # Launch the VM
+    log "Opening VM..."
+    if ! open "$VM_PATH"; then
+        error "Failed to open VM. Trying alternative method..."
+        # Try opening UTM directly
+        open "/Applications/UTM.app"
+        echo ""
+        echo "⚠️  Please open the VM manually in UTM:"
+        echo "   Look for 'OpenClaw-Secure' in the UTM window"
+        echo ""
+        return 1
+    fi
+    
+    echo ""
+    echo "✅ VM LAUNCHED!"
+    echo ""
+    echo "UTM window should open shortly."
+    echo ""
+    echo "📋 NEXT STEPS:"
+    echo "   1. Wait for VM window to appear"
+    echo "   2. Login as: root (no password)"
+    echo "   3. Type: setup-alpine"
+    echo "   4. Follow prompts to install to /dev/vda"
+    echo "   5. Reboot when done"
+    echo ""
     
     return 0
 }
